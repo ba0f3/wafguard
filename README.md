@@ -74,6 +74,8 @@ Configuration is one JSON document — start from `deploy/wafguard.example.json`
 | `redis.username` / `redis.password` | Optional ACL credentials for the Redis primary (also used for the master in failover). Plaintext in the mounted JSON — keep that file private. |
 | `redis.sentinel.username` / `redis.sentinel.password` | Optional ACL credentials used only when connecting to Sentinel nodes. |
 | `default_mode` | `observe` (shadow, default) or `enforce`; seeds Redis only on first boot. |
+| `ip_reputation.mode` | VPN and datacenter IP matching for all apps. Defaults to `observe` to count matches. Set `block` to reject them with HTTP 403 or `off` to disable matching and feed downloads. |
+| `ip_reputation.sources` | Optional HTTPS feed URLs that replace the default `is-vpn` IPv4 and IPv6 feeds. |
 | `admission_ttl_seconds` | Optional; if set, must be >= 30. |
 | `limits.max_inflight` | Cap on concurrent SPOE requests. |
 | `limits.allowed_apps` | Allowlist of application names accepted from HAProxy. |
@@ -102,6 +104,30 @@ curl -fsS -X PUT http://127.0.0.1:19200/v1/apps/sample_app/policy \
 ```
 
 Use `"mode":"observe"` to roll back, and `POST /v1/apps/{app}/unban` to clear an accidental ban. Admin request bodies are limited to 64 KiB (larger ones return HTTP 413).
+
+### VPN and datacenter IP filtering
+
+Wafguard starts in `observe` mode when you omit `ip_reputation.mode`.
+
+Watch `wafguard_events_total{kind="vpn_datacenter",result="observe"}` to count
+requests that would be blocked. Debug logs include the client IP, app and
+`reason=vpn_datacenter`. Set `mode` to `block` and restart wafguard to enable
+HTTP 403 responses through the existing HAProxy `check-ban` rule. Blocked
+requests increment the same counter with `result="block"`. This mode applies
+independently of the behavioral mode in Redis. Reputation applies after the
+admission check allows a non-whitelisted IP. To exempt an IP in the feed,
+add it to the app's `whitelist_ips`.
+
+The default feeds combine VPN, datacenter and some bot IPs in one list.
+To use your own sources, set `sources` to an array of HTTPS URLs. Each feed
+can contain up to 8 MiB of plaintext with one IPv4 or IPv6 CIDR or IP address
+per line. Blank lines and lines beginning with `#` are allowed. [is-vpn feeds and coverage](https://github.com/josephrocca/is-vpn/tree/main)
+
+Wafguard fetches feeds in the background on startup and every 12 hours.
+If any feed fails to load, it keeps the previous in-memory snapshot and
+retries after one minute. Requests follow the usual admission policy
+until the first successful load. Lookups use merged IP ranges indexed by
+the first 12 bits of the address, with no network calls for the list.
 
 ### Understanding counter logs
 

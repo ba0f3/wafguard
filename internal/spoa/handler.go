@@ -2,9 +2,11 @@ package spoa
 
 import (
 	"context"
+	"net/netip"
 	"time"
 
 	"github.com/ba0f3/haproxy-waf-spoe/internal/event"
+	"github.com/ba0f3/haproxy-waf-spoe/internal/ipreputation"
 	"github.com/ba0f3/haproxy-waf-spoe/internal/logging"
 	"github.com/dropmorepackets/haproxy-go/pkg/encoding"
 )
@@ -38,6 +40,8 @@ type Handler struct {
 	Timeout     time.Duration
 	MaxInflight int
 	Telemetry   Telemetry
+
+	MatchIPReputation func(netip.Addr) ipreputation.Mode
 
 	sem chan struct{}
 }
@@ -136,6 +140,16 @@ func (h *Handler) HandleSPOE(ctx context.Context, w *encoding.ActionWriter, m *e
 			result = "degraded"
 			why = "redis_error: " + err.Error()
 			d = event.UnknownDecision(true)
+		}
+		if h.MatchIPReputation != nil && d.Action == event.ActionAllow && !d.Whitelisted {
+			switch mode := h.MatchIPReputation(ev.Request.ClientIP); mode {
+			case ipreputation.Observe, ipreputation.Block:
+				d.Explanation = "vpn_datacenter"
+				if mode == ipreputation.Block {
+					d.Action = event.ActionBan
+				}
+				h.Telemetry.RecordEvent("vpn_datacenter", string(mode))
+			}
 		}
 		decision = d
 		if d.Explanation != "" {

@@ -20,6 +20,7 @@ import (
 	"github.com/ba0f3/haproxy-waf-spoe/internal/admin"
 	"github.com/ba0f3/haproxy-waf-spoe/internal/enrich"
 	"github.com/ba0f3/haproxy-waf-spoe/internal/event"
+	"github.com/ba0f3/haproxy-waf-spoe/internal/ipreputation"
 	"github.com/ba0f3/haproxy-waf-spoe/internal/logging"
 	"github.com/ba0f3/haproxy-waf-spoe/internal/policy"
 	"github.com/ba0f3/haproxy-waf-spoe/internal/spoa"
@@ -50,6 +51,7 @@ type fileConfig struct {
 	EnrichLogFile            string                   `json:"enrich_log_file"`
 	EnrichApplication        string                   `json:"enrich_application"`
 	LogLevel                 string                   `json:"log_level,omitempty"`
+	IPReputation             ipreputation.Config      `json:"ip_reputation,omitempty"`
 }
 
 type redisOptions struct {
@@ -73,7 +75,8 @@ type limitsConfig struct {
 }
 
 type runtimeConfig struct {
-	file fileConfig
+	file         fileConfig
+	ipReputation *ipreputation.List
 }
 
 func loadConfig(r io.Reader) (runtimeConfig, error) {
@@ -108,7 +111,11 @@ func loadConfig(r io.Reader) (runtimeConfig, error) {
 	if fc.AdminHTTPAuth != "" && fc.AdminHTTPAuthToken == "" {
 		return runtimeConfig{}, errors.New("admin_http_auth_token required with admin_http_auth")
 	}
-	return runtimeConfig{file: fc}, nil
+	reputation, err := ipreputation.New(fc.IPReputation)
+	if err != nil {
+		return runtimeConfig{}, err
+	}
+	return runtimeConfig{file: fc, ipReputation: reputation}, nil
 }
 
 // Redis I/O is bounded well inside the SPOE handler budget (450 ms) so a
@@ -230,6 +237,9 @@ func run(ctx context.Context, cfg runtimeConfig) error {
 		allowed[a] = struct{}{}
 	}
 	h := spoa.NewHandler(store, event.Limits{AllowedApps: allowed, MaxPathLen: 1024, MaxRuleIDs: 64, MaxCategoryLen: 64})
+	if cfg.ipReputation != nil {
+		h.MatchIPReputation = cfg.ipReputation.Match
+	}
 	if fc.Limits.MaxInflight > 0 {
 		h = h.WithMaxInflight(fc.Limits.MaxInflight)
 	}
@@ -249,6 +259,9 @@ func run(ctx context.Context, cfg runtimeConfig) error {
 		return err
 	}
 	logging.Infof("spoe listening addr=%s", l.Addr())
+	if cfg.ipReputation != nil {
+		go cfg.ipReputation.Run(ctx)
+	}
 	go func() { _ = agent.Serve(l) }()
 
 	if fc.Metrics != "" {

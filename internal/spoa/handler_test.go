@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ba0f3/haproxy-waf-spoe/internal/event"
+	"github.com/ba0f3/haproxy-waf-spoe/internal/ipreputation"
 	"github.com/ba0f3/haproxy-waf-spoe/internal/logging"
 	"github.com/dropmorepackets/haproxy-go/pkg/encoding"
 )
@@ -51,6 +52,7 @@ type fakeBackend struct {
 	checkCalls   int
 	observeCalls int
 	checkAction  event.Action
+	whitelisted  bool
 	checkSlow    time.Duration
 	checkErr     error
 	observeErr   error
@@ -75,13 +77,71 @@ func (f *fakeBackend) Check(ctx context.Context, req event.Request) (event.Decis
 		action = event.ActionAllow
 	}
 	return event.Decision{
-		Action: action,
+		Action:      action,
+		Whitelisted: f.whitelisted,
 		Admission: &event.Admission{
 			Generation: "gen1",
 			At:         time.Now(),
 			Mode:       event.ModeObserve,
 		},
 	}, nil
+}
+
+type reputationTelemetry struct {
+	noopTelemetry
+	result string
+}
+
+func (m *reputationTelemetry) RecordEvent(kind, result string) {
+	if kind == "vpn_datacenter" {
+		m.result = result
+	}
+}
+
+func TestCheckBanIPReputation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		mode        ipreputation.Mode
+		whitelisted bool
+		action      event.Action
+		storeErr    error
+		wantAction  event.Action
+		wantMetric  string
+	}{
+		{name: "observe", mode: ipreputation.Observe, wantAction: event.ActionAllow, wantMetric: "observe"},
+		{name: "block", mode: ipreputation.Block, wantAction: event.ActionBan, wantMetric: "block"},
+		{name: "miss", mode: ipreputation.Off, wantAction: event.ActionAllow},
+		{name: "whitelist", mode: ipreputation.Block, whitelisted: true, wantAction: event.ActionAllow},
+		{name: "existing ban", mode: ipreputation.Block, action: event.ActionBan, wantAction: event.ActionBan},
+		{name: "degraded", mode: ipreputation.Block, storeErr: errors.New("unavailable"), wantAction: event.ActionUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := NewHandler(&fakeBackend{checkAction: tc.action, whitelisted: tc.whitelisted, checkErr: tc.storeErr},
+				event.Limits{AllowedApps: map[string]struct{}{"sample_app": {}}})
+			m := &reputationTelemetry{}
+			h.Telemetry = m
+			h.MatchIPReputation = func(ip netip.Addr) ipreputation.Mode {
+				if ip != netip.MustParseAddr("2001:db8::8") {
+					t.Fatalf("lookup IP = %s", ip)
+				}
+				return tc.mode
+			}
+			msg := mustMessage(t, "check-ban", map[string]string{
+				"schema_version": "1", "request_id": "550e8400-e29b-41d4-a716-446655440000",
+				"app": "sample_app", "client_ip": "2001:db8::8", "peer_ip": "192.0.2.1", "path": "/",
+			})
+			w := encoding.NewActionWriter(nil, 0)
+			h.HandleSPOE(t.Context(), w, msg)
+			want := encoding.NewActionWriter(nil, 0)
+			if err := want.SetString(encoding.VarScopeTransaction, "action", string(tc.wantAction)); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.HasPrefix(w.Bytes(), want.Bytes()) || m.result != tc.wantMetric {
+				t.Errorf("ACK = %q, want prefix %q; reputation metric = %q, want %q",
+					w.Bytes(), want.Bytes(), m.result, tc.wantMetric)
+			}
+		})
+	}
 }
 
 func (f *fakeBackend) Observe(ctx context.Context, ev event.Event) error {

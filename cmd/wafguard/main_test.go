@@ -105,7 +105,7 @@ func TestCloseListenerIgnoresDoubleClose(t *testing.T) {
 
 func TestRunLogsStartupListenersAndRedis(t *testing.T) {
 	mr := miniredis.RunT(t)
-	cfg, err := loadConfig(strings.NewReader(`{"version":1,"spop_listen":"127.0.0.1:0","metrics_listen":"127.0.0.1:0","redis":{"addr":"` + mr.Addr() + `"},"limits":{"allowed_apps":["sample_app"]}}`))
+	cfg, err := loadConfig(strings.NewReader(`{"version":1,"spop_listen":"127.0.0.1:0","metrics_listen":"127.0.0.1:0","redis":{"addr":"` + mr.Addr() + `"},"limits":{"allowed_apps":["sample_app"]},"ip_reputation":{"mode":"off"}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,6 +145,25 @@ func TestConfigValidation(t *testing.T) {
 	_, err = loadConfig(strings.NewReader(`{"version":1,"spop_listen":":0","redis":{"addr":"127.0.0.1:6379"},"admin_read_socket":"/tmp/x","admin_write_socket":"/tmp/x"}`))
 	if err == nil {
 		t.Fatal("expected socket collision")
+	}
+}
+
+func TestIPReputationConfig(t *testing.T) {
+	base := `{"version":1,"spop_listen":":0","redis":{"addr":"127.0.0.1:6379"},`
+	for _, tc := range []struct {
+		config string
+		valid  bool
+	}{
+		{`"ip_reputation":{"mode":"observe"}`, true},
+		{`"ip_reputation":{"mode":"block","sources":["https://feeds.example/networks.txt"]}`, true},
+		{`"ip_reputation":{"mode":"off"}`, true},
+		{`"ip_reputation":{"mode":"enforce"}`, false},
+		{`"ip_reputation":{"mode":"block","sources":["http://feeds.example/networks.txt"]}`, false},
+	} {
+		_, err := loadConfig(strings.NewReader(base + tc.config + "}"))
+		if (err == nil) != tc.valid {
+			t.Errorf("loadConfig(%s) = %v, want valid = %t", tc.config, err, tc.valid)
+		}
 	}
 }
 
